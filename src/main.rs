@@ -15,13 +15,15 @@ use tokio::signal;
 async fn main() {
     const DEFAULT_PORT: u16 = 8080;
 
-    let app_port = match env::var("APP_PORT") {
-        Ok(val) => val
-            .is_empty()
-            .then(|| DEFAULT_PORT.to_string())
-            .unwrap_or(val),
-        Err(_) => DEFAULT_PORT.to_string(),
-    };
+    let app_host = env::var("APP_HOST")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "[::]".to_string());
+
+    let app_port: u16 = env::var("APP_PORT")
+        .ok()
+        .and_then(|val| val.parse().ok())
+        .unwrap_or(DEFAULT_PORT);
 
     const IMAGE_LIMIT_10MB: usize = 1024 * 1024 * 10;
 
@@ -31,11 +33,10 @@ async fn main() {
         .route("/alive", get(controller::status_ok))
         .route("/ready", get(controller::status_ok))
         .route("/info", post(controller::info))
-        .layer(DefaultBodyLimit::max(IMAGE_LIMIT_10MB))
         .route("/draw", post(controller::draw))
         .layer(DefaultBodyLimit::max(IMAGE_LIMIT_10MB));
 
-    let bind_addr = format!("0.0.0.0:{app_port}");
+    let bind_addr = format!("{app_host}:{app_port}");
     let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
         Ok(lsn) => lsn,
         Err(err) => panic!("Bind to {bind_addr} error: {err}"),
