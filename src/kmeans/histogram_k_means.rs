@@ -1,29 +1,33 @@
 use crate::img_utils::{color_point::ColorPoint, histogram::Histogram, rgb_color::RgbColor};
 use rand::prelude::*;
-use std::{
-    cmp::Ordering,
-    collections::{HashMap, HashSet},
-};
+
+// Предполагаем RGBA (4 канала) или RGB (3 канала) — используем массив фиксированной длины на стеке,
+// чтобы полностью исключить аллокации Vec внутри каждой точки.
+const MAX_DIM: usize = 4;
 
 struct ClusterEntry {
-    histogram_point: ColorPoint,
+    color: [f32; MAX_DIM],
+    weight: f32,
     cluster_number: u32,
-    weighted_colors: Vec<u32>,
 }
 
 impl ClusterEntry {
     pub fn new(histogram_point: &ColorPoint, cluster_number: u32) -> Self {
+        let mut color = [0.0_f32; MAX_DIM];
+        for (i, &val) in histogram_point
+            .color
+            .to_vec()
+            .iter()
+            .enumerate()
+            .take(MAX_DIM)
+        {
+            color[i] = val as f32;
+        }
+
         Self {
+            color,
+            weight: histogram_point.weight,
             cluster_number,
-            histogram_point: histogram_point.clone(),
-            weighted_colors: {
-                histogram_point
-                    .color
-                    .to_vec()
-                    .iter()
-                    .map(|value| (*value) * histogram_point.weight as u32)
-                    .collect::<Vec<_>>()
-            },
         }
     }
 }
@@ -34,245 +38,207 @@ pub fn cluster(
     number_of_clusters: u32,
     max_try_count: u32,
 ) -> Vec<ColorPoint> {
-    let mut cluster_data = init_cluster_data(histogram, number_of_clusters as usize);
+    let num_clusters = number_of_clusters as usize;
+    let dim = RgbColor::dim().min(MAX_DIM);
+    let mut cluster_data = init_cluster_data(histogram, num_clusters);
 
-    if cluster_data.is_empty() {
+    if cluster_data.is_empty() || num_clusters == 0 {
         return Vec::new();
     }
 
-    let mut cluster_centers = allocate_centers(number_of_clusters);
-    let mut try_counter: u32 = 0_u32;
+    // Переиспользуемые буферы: выделяются ОДИН раз за весь вызов `cluster`.
+    let mut cluster_centers = vec![[0.0_f32; MAX_DIM]; num_clusters];
+    let mut cluster_weights = vec![0.0_f64; num_clusters];
+    let mut new_data_clusters = vec![0_u32; cluster_data.len()];
+    let mut cluster_counts = vec![0_usize; num_clusters];
+
+    let mut try_counter = 0_u32;
 
     while try_counter < max_try_count {
-        match calc_cluster_centers(&cluster_data, number_of_clusters) {
-            Some(new_cluster_centers) => {
-                cluster_centers = new_cluster_centers;
-            }
-            None => break,
+        if !calc_cluster_centers(
+            &cluster_data,
+            &mut cluster_centers,
+            &mut cluster_weights,
+            dim,
+        ) {
+            break;
         }
 
-        match calc_data_clusters(&cluster_data, &cluster_centers) {
-            Some(data_clusters) => {
-                // update cluster numbers.
-                cluster_data.iter_mut().enumerate().for_each(|(i, entry)| {
-                    entry.cluster_number = data_clusters[i];
-                })
-            }
-            None => break,
+        if !calc_data_clusters(
+            &cluster_data,
+            &cluster_centers,
+            &mut new_data_clusters,
+            &mut cluster_counts,
+            dim,
+        ) {
+            break;
+        }
+
+        // Обновляем номера кластеров у точек.
+        for (entry, &new_cluster) in cluster_data
+            .iter_mut()
+            .zip(new_data_clusters
+            .iter())
+        {
+            entry.cluster_number = new_cluster;
         }
 
         try_counter += 1;
     }
 
-    let mut centers: Vec<ColorPoint> = Vec::new();
-    let total_number_of_points = cluster_data.len();
+    let cluster_shares = calc_cluster_shares(&cluster_data, num_clusters);
+    let mut centers = Vec::with_capacity(num_clusters);
 
-    cluster_centers
+    for (cluster_number, center) in cluster_centers
         .iter()
         .enumerate()
-        .for_each(|(cluster_number, center)| {
-            let number_of_points_in_cluster = cluster_data
-                .iter()
-                .filter(|&entry| entry.cluster_number == cluster_number as u32)
-                .count();
-            let weight = number_of_points_in_cluster as f32 / total_number_of_points as f32;
-
-            match RgbColor::from_f32_vec(center) {
-                Ok(color) => {
-                    centers.push(ColorPoint::new(color, weight));
-                }
-                Err(err) => println!(
-                    "Unable to get Rgb color for cluster_number: {cluster_number}. Err: {err}"
-                ),
-            };
-        });
+    {
+        // Передаем срез нужной размерности `dim` в RgbColor::from_f32_vec
+        match RgbColor::from_f32_vec(&center[..dim]) {
+            Ok(color) => {
+                centers.push(ColorPoint::new(color, cluster_shares[cluster_number]));
+            }
+            Err(err) => {
+                println!("Unable to get Rgb color for cluster_number: {cluster_number}. Err: {err}")
+            }
+        }
+    }
 
     centers
 }
 
 fn calc_cluster_centers(
     cluster_data: &[ClusterEntry],
-    number_of_clusters: u32,
-) -> Option<Vec<Vec<f32>>> {
-    // Sum cluster weights.
-    // And accumulate cluster centers sum.
-    let mut cluster_weights = HashMap::new();
-    let mut cluster_centers = allocate_centers(number_of_clusters);
+    cluster_centers: &mut [[f32; MAX_DIM]],
+    cluster_weights: &mut [f64],
+    dim: usize,
+) -> bool {
+    // Очищаем переиспользуемые буферы без новых аллокаций.
+    cluster_weights.fill(0.0);
+    let mut accum_centers = vec![[0.0_f64; MAX_DIM]; cluster_centers.len()];
 
-    cluster_data.iter().for_each(|cluster_entry| {
-        let cluster_number = &cluster_entry.cluster_number;
+    for entry in cluster_data {
+        let idx = entry.cluster_number as usize;
+        let weight = entry.weight as f64;
+        cluster_weights[idx] += weight;
 
-        // Sum cluster weights.
-        let cluster_weight = cluster_weights.entry(cluster_number).or_insert(0_f32);
-        *cluster_weight += &cluster_entry.histogram_point.weight;
+        for i in 0..dim {
+            accum_centers[idx][i] += (entry.color[i] as f64) * weight;
+        }
+    }
 
-        // Accumulate cluster centers sum.
-        let cluster_center = &mut cluster_centers[*cluster_number as usize];
-        cluster_center
-            .iter_mut()
-            .enumerate()
-            .for_each(|(i, center)| {
-                *center += cluster_entry.weighted_colors[i] as f32;
-            });
-    });
+    // Если хотя бы один кластер опустел — прерываем алгоритм.
+    if cluster_weights.iter().any(|&w| w == 0.0) {
+        return false;
+    }
 
-    // Mean cluster centers.
-    cluster_centers
+    for (k, center) in cluster_centers
         .iter_mut()
         .enumerate()
-        .for_each(|(cluster_number, cluster_center)| {
-            if let Some(cluster_weight) = cluster_weights.get(&(cluster_number as u32)) {
-                {
-                    cluster_center.iter_mut().for_each(|center| {
-                        *center /= cluster_weight;
-                    });
-                }
-            }
-        });
+    {
+        let inv_weight = 1.0 / cluster_weights[k];
+        for i in 0..dim {
+            center[i] = (accum_centers[k][i] * inv_weight) as f32;
+        }
+    }
 
-    Some(cluster_centers)
+    true
 }
 
 fn calc_data_clusters(
     cluster_data: &[ClusterEntry],
-    cluster_centers: &[Vec<f32>],
-) -> Option<Vec<u32>> {
-    let mut new_data_clusters = cluster_data
-        .iter()
-        .map(|entry| entry.cluster_number)
-        .collect::<Vec<_>>();
+    cluster_centers: &[[f32; MAX_DIM]],
+    new_data_clusters: &mut [u32],
+    cluster_counts: &mut [usize],
+    dim: usize,
+) -> bool {
+    cluster_counts.fill(0);
     let mut changed = false;
-    let mut distances = vec![0_f32; cluster_centers.len()];
 
-    cluster_data
+    for (i, entry) in cluster_data.iter().enumerate() {
+        let new_cluster_number =
+            get_nearest_cluster_index(&entry.color, cluster_centers, dim) as u32;
+
+        if new_cluster_number != entry.cluster_number {
+            changed = true;
+        }
+
+        cluster_counts[new_cluster_number as usize] += 1;
+        new_data_clusters[i] = new_cluster_number;
+    }
+
+    if !changed || cluster_counts.contains(&0) {
+        return false;
+    }
+
+    true
+}
+
+#[inline]
+fn get_nearest_cluster_index(
+    point: &[f32; MAX_DIM],
+    cluster_centers: &[[f32; MAX_DIM]],
+    dim: usize,
+) -> usize {
+    let mut min_cluster_index = 0;
+    let mut min_distance_squared = f32::MAX;
+
+    for (i, center) in cluster_centers
         .iter()
         .enumerate()
-        .for_each(|(entry_ix, entry)| {
-            // for each point we calc distances to each cluster center.
-            cluster_centers
-                .iter()
-                .enumerate()
-                .for_each(|(cluster_number, center)| {
-                    distances[cluster_number] =
-                        distance(&entry.histogram_point.color.to_f32_vec(), center);
-                });
-
-            // pick up cluster with minimum distance to it.
-            let new_cluster_number = min_distance_index(&distances);
-
-            // apply new cluster number to point.
-            if entry.cluster_number != new_cluster_number as u32 {
-                // note cluster changed.
-                changed = true;
-                new_data_clusters[entry_ix] = new_cluster_number as u32;
-            }
-        });
-
-    if !changed {
-        return None;
-    }
-
-    // calc new number of clusters in data.
-    let counts: HashSet<&u32> = HashSet::from_iter(new_data_clusters.iter());
-
-    // if lost any cluster then return None.
-    if counts.len() < cluster_centers.len() {
-        return None;
-    }
-
-    Some(new_data_clusters)
-}
-
-fn distance(point_a: &[f32], point_b: &[f32]) -> f32 {
-    let mut sum_squared_diffs = 0_f32;
-
-    point_a.iter().enumerate().for_each(|(i, _)| {
-        sum_squared_diffs += (point_a[i] - point_b[i]).powf(2_f32);
-    });
-
-    sum_squared_diffs.sqrt()
-}
-
-fn min_distance_index(values: &[f32]) -> usize {
-    let mut index_of_min_value: usize = 0;
-    let mut small_value = values[index_of_min_value];
-
-    values.iter().enumerate().for_each(|(i, value)| {
-        if value.total_cmp(&small_value) == Ordering::Less {
-            {
-                small_value = *value;
-                index_of_min_value = i;
-            }
+    {
+        let mut distance_squared = 0.0_f32;
+        for d in 0..dim {
+            let diff = point[d] - center[d];
+            distance_squared += diff * diff;
         }
-    });
 
-    index_of_min_value
-}
+        if distance_squared < min_distance_squared {
+            min_distance_squared = distance_squared;
+            min_cluster_index = i;
+        }
+    }
 
-fn allocate_centers(num_clusters: u32) -> Vec<Vec<f32>> {
-    let num_dimentions = RgbColor::dim();
-    vec![vec![0_f32; num_dimentions]; num_clusters as usize]
+    min_cluster_index
 }
 
 fn init_cluster_data(histogram: &Histogram, number_of_clusters: usize) -> Vec<ClusterEntry> {
     let vec = histogram.to_vec();
 
-    if vec.is_empty() {
+    if vec.is_empty() || number_of_clusters == 0 {
         return Vec::new();
     }
 
+    let mut cluster_numbers: Vec<u32> = (0..vec.len())
+        .map(|i| (i % number_of_clusters) as u32)
+        .collect();
+
     let mut rng = rand::thread_rng();
+    cluster_numbers.shuffle(&mut rng);
 
-    let cluster_data = vec
-        .iter()
-        .enumerate()
-        .map(|(i, color_point)| {
-            let cluster_number = match i < number_of_clusters {
-                true => i,
-                false => rng.gen_range(0..number_of_clusters),
-            };
-
-            ClusterEntry::new(color_point, cluster_number as u32)
-        })
-        .collect::<Vec<_>>();
-
-    cluster_data
+    vec.iter()
+        .zip(cluster_numbers)
+        .map(|(color_point, cluster_number)| ClusterEntry::new(color_point, cluster_number))
+        .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn calc_cluster_shares(cluster_data: &[ClusterEntry], number_of_clusters: usize) -> Vec<f32> {
+    let mut cluster_shares = vec![0.0_f64; number_of_clusters];
+    let mut total_weight = 0.0_f64;
 
-    #[test]
-    fn distance_success() {
-        let point_a = vec![1.0; 4];
-        let point_b = vec![3.0; 4];
-        let actual = distance(&point_a, &point_b);
-        assert_eq!(actual, 4.0);
-
-        let point_a = vec![-1.0; 4];
-        let point_b = vec![-3.0; 4];
-        let actual = distance(&point_a, &point_b);
-        assert_eq!(actual, 4.0);
-
-        let point_a = vec![-1.0; 4];
-        let point_b = vec![1.0; 4];
-        let actual = distance(&point_a, &point_b);
-        assert_eq!(actual, 4.0);
+    for entry in cluster_data {
+        let weight = entry.weight as f64;
+        cluster_shares[entry.cluster_number as usize] += weight;
+        total_weight += weight;
     }
 
-    #[test]
-    fn min_distance_index_success() {
-        let values = vec![1.0, 2.0, 3.0, 4.0];
-        let actual = min_distance_index(&values);
-        assert_eq!(actual, 0);
-
-        let values = vec![2.0, 3.0, 4.0, 1.0];
-        let actual = min_distance_index(&values);
-        assert_eq!(actual, 3);
-
-        let values = vec![2.0, 3.0, 1.0, 4.0];
-        let actual = min_distance_index(&values);
-        assert_eq!(actual, 2);
+    if total_weight == 0.0 {
+        return vec![0.0_f32; number_of_clusters];
     }
+
+    let inv_total_weight = 1.0 / total_weight;
+    cluster_shares
+        .into_iter()
+        .map(|w| (w * inv_total_weight) as f32)
+        .collect()
 }
