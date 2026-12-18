@@ -1,4 +1,4 @@
-FROM docker.io/rust:1.76.0 as builder
+FROM docker.io/rust:1.86.0 AS builder
 
 WORKDIR /usr/src/app
 
