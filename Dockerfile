@@ -6,7 +6,7 @@ RUN rustup target add x86_64-unknown-linux-musl
 
 COPY Cargo.toml ./
 COPY src src
-RUN cargo build --target x86_64-unknown-linux-musl --release
+RUN cargo build --target x86_64-unknown-linux-musl --release --locked
 
 FROM scratch
 
